@@ -1,0 +1,391 @@
+"""
+Sprout Auto-Swiper (Selenium version)
+======================================
+Automatically swipes RIGHT (apply) on entry-level tech jobs in CA or AZ,
+and LEFT (skip) on everything else at app.usesprout.com.
+
+SETUP (run once in your terminal):
+    pip install selenium webdriver-manager
+
+RUN:
+    python sprout_auto_swipe.py
+"""
+
+import time
+import re
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium.common.exceptions import (
+    NoSuchElementException, WebDriverException, StaleElementReferenceException
+)
+
+try:
+    from webdriver_manager.chrome import ChromeDriverManager
+    USE_WEBDRIVER_MANAGER = True
+except ImportError:
+    USE_WEBDRIVER_MANAGER = False
+
+# ─────────────────────────────────────────────
+# CONFIG — edit these if needed
+# ─────────────────────────────────────────────
+
+TARGET_STATES = ["california", "ca", "arizona", "az"]
+
+ENTRY_LEVEL_TITLES = [
+    "entry level", "entry-level", "junior", "jr.", "jr ",
+    "new grad", "new graduate", "associate", "intern", "internship",
+    "graduate", "early career",
+]
+
+ENTRY_LEVEL_EXPERIENCE = [
+    "0-1 year", "0-2 year", "1 year", "2 year",
+    "0 year", "no experience", "less than 1", "less than 2",
+]
+
+TECH_KEYWORDS = [
+    "software", "engineer", "developer", "data", "analyst", "it ",
+    "cloud", "devops", "qa", "testing", "security", "network",
+    "systems", "product", "program", "technical", "technology",
+    "computer", "web", "frontend", "backend", "full stack", "fullstack",
+    "mobile", "ios", "android", "machine learning", "ai", "ml",
+    "database", "infrastructure", "support", "administrator",
+]
+
+# Delay between swipes (seconds) — lower = faster, but may miss card loads
+SWIPE_DELAY = 1.5
+
+# Max jobs to process (set to None for unlimited)
+MAX_JOBS = None
+
+# ─────────────────────────────────────────────
+# HELPERS
+# ─────────────────────────────────────────────
+
+def normalize(text: str) -> str:
+    return text.lower().strip()
+
+def contains_any(text: str, keywords: list) -> bool:
+    t = normalize(text)
+    return any(kw.lower() in t for kw in keywords)
+
+def is_target_location(location_text: str) -> bool:
+    loc = normalize(location_text)
+    if "remote" in loc and not any(s in loc for s in TARGET_STATES):
+        return False
+    return any(state in loc for state in TARGET_STATES)
+
+def is_entry_level(title: str, description: str = "") -> bool:
+    combined = normalize(f"{title} {description}")
+    return contains_any(combined, ENTRY_LEVEL_TITLES) or contains_any(combined, ENTRY_LEVEL_EXPERIENCE)
+
+def is_tech_job(title: str, description: str = "") -> bool:
+    combined = normalize(f"{title} {description}")
+    return contains_any(combined, TECH_KEYWORDS)
+
+def should_apply(title: str, location: str, description: str = "") -> bool:
+    return (
+        is_target_location(location)
+        and is_entry_level(title, description)
+        and is_tech_job(title, description)
+    )
+
+# ─────────────────────────────────────────────
+# SCRAPE JOB CARD
+# ─────────────────────────────────────────────
+
+def find_first(driver, selectors: list):
+    """Return the first visible element matching any CSS selector."""
+    for sel in selectors:
+        try:
+            el = driver.find_element(By.CSS_SELECTOR, sel)
+            if el and el.is_displayed():
+                return el
+        except (NoSuchElementException, StaleElementReferenceException):
+            continue
+    return None
+
+def find_all(driver, selectors: list):
+    """Return all visible elements matching any CSS selector."""
+    results = []
+    for sel in selectors:
+        try:
+            els = driver.find_elements(By.CSS_SELECTOR, sel)
+            results.extend([e for e in els if e.is_displayed()])
+        except Exception:
+            continue
+    return results
+
+def get_job_info(driver) -> dict:
+    info = {"title": "", "location": "", "description": "", "raw": ""}
+
+    try:
+        # ── Raw card text ────────────────────────────────────────────
+        card_selectors = [
+            "[class*='job-card']", "[class*='JobCard']",
+            "[class*='card']", "main",
+            "[class*='swipe']", "[class*='listing']",
+        ]
+        card_el = find_first(driver, card_selectors)
+        if card_el:
+            info["raw"] = card_el.text
+
+        # ── Title ────────────────────────────────────────────────────
+        title_selectors = [
+            "h1", "h2", "h3",
+            "[class*='title']", "[class*='Title']",
+            "[class*='job-name']", "[class*='role']",
+        ]
+        el = find_first(driver, title_selectors)
+        if el:
+            t = el.text.strip()
+            if t and len(t) < 200:
+                info["title"] = t
+
+        # ── Location ─────────────────────────────────────────────────
+        location_selectors = [
+            "[class*='location']", "[class*='Location']",
+            "[class*='city']", "[class*='address']",
+            "[aria-label*='location']",
+        ]
+        el = find_first(driver, location_selectors)
+        if el:
+            info["location"] = el.text.strip()
+
+        # ── Description ──────────────────────────────────────────────
+        desc_selectors = [
+            "[class*='description']", "[class*='Description']",
+            "[class*='details']", "[class*='summary']", "p",
+        ]
+        parts = []
+        for el in find_all(driver, desc_selectors)[:8]:
+            t = el.text.strip()
+            if t:
+                parts.append(t)
+        info["description"] = " ".join(parts)
+
+        # ── Fallback: parse raw text ──────────────────────────────────
+        if not info["title"] and info["raw"]:
+            lines = [l.strip() for l in info["raw"].splitlines() if l.strip()]
+            if lines:
+                info["title"] = lines[0]
+
+        if not info["location"] and info["raw"]:
+            match = re.search(
+                r'([A-Za-z ]+,\s*(CA|California|AZ|Arizona))',
+                info["raw"], re.IGNORECASE
+            )
+            if match:
+                info["location"] = match.group(0)
+
+    except Exception as e:
+        print(f"  ⚠️  Error reading job card: {e}")
+
+    return info
+
+# ─────────────────────────────────────────────
+# SWIPE
+# ─────────────────────────────────────────────
+
+def swipe(driver, direction: str):
+    """direction: 'right' (apply) or 'left' (skip)"""
+    key = Keys.ARROW_RIGHT if direction == "right" else Keys.ARROW_LEFT
+
+    # Strategy 1: send arrow key to active element
+    try:
+        driver.switch_to.active_element.send_keys(key)
+        return
+    except Exception:
+        pass
+
+    # Strategy 2: send arrow key to body
+    try:
+        driver.find_element(By.TAG_NAME, "body").send_keys(key)
+        return
+    except Exception:
+        pass
+
+    # Strategy 3: click apply/skip buttons by class
+    if direction == "right":
+        btn_selectors = [
+            "button[class*='apply']", "button[class*='Apply']",
+            "[aria-label*='apply']", "[data-action*='apply']",
+        ]
+        btn_texts = ["Apply", "Yes", "Like"]
+    else:
+        btn_selectors = [
+            "button[class*='skip']", "button[class*='Skip']",
+            "[aria-label*='skip']", "[data-action*='skip']",
+        ]
+        btn_texts = ["Skip", "No", "Pass", "Discard"]
+
+    el = find_first(driver, btn_selectors)
+    if el:
+        el.click()
+        return
+
+    # Strategy 4: find buttons by visible text
+    try:
+        buttons = driver.find_elements(By.TAG_NAME, "button")
+        for btn in buttons:
+            if btn.is_displayed() and btn.text.strip() in btn_texts:
+                btn.click()
+                return
+    except Exception:
+        pass
+
+    print("  ⚠️  Could not swipe — try the debug snapshot to inspect the DOM.")
+
+# ─────────────────────────────────────────────
+# DETECT END OF FEED
+# ─────────────────────────────────────────────
+
+def is_feed_empty(driver) -> bool:
+    empty_signals = [
+        "no more jobs", "you've seen all", "no jobs available",
+        "check back later", "all caught up", "no listings",
+    ]
+    try:
+        body = normalize(driver.find_element(By.TAG_NAME, "body").text)
+        return any(sig in body for sig in empty_signals)
+    except Exception:
+        return False
+
+# ─────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────
+
+def main():
+    print("\n🌱 Sprout Auto-Swiper (Selenium) Starting...\n")
+    print("Criteria:")
+    print("  ✅ APPLY  → Entry-level tech job in California or Arizona")
+    print("  ❌ SKIP   → Everything else\n")
+
+    # ── Launch Chrome ────────────────────────────────────────────────
+    options = Options()
+    options.add_argument("--start-maximized")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+    options.add_argument("--disable-blink-features=AutomationControlled")
+
+    try:
+        if USE_WEBDRIVER_MANAGER:
+            print("🔧 Using webdriver-manager to find ChromeDriver...\n")
+            driver = webdriver.Chrome(
+                service=Service(ChromeDriverManager().install()),
+                options=options
+            )
+        else:
+            print("🔧 Launching Chrome (ChromeDriver must be in your PATH)...\n")
+            driver = webdriver.Chrome(options=options)
+    except WebDriverException as e:
+        print(f"\n❌ Could not launch Chrome:\n{e}")
+        print("\nTroubleshooting:")
+        print("  1. Make sure Google Chrome is installed.")
+        print("  2. Install the helper:  pip install webdriver-manager")
+        print("  3. Re-run this script.")
+        return
+
+    applied = 0
+    skipped = 0
+    processed = 0
+    consecutive_errors = 0
+
+    try:
+        # ── Open Sprout ──────────────────────────────────────────────
+        print("🌐 Opening app.usesprout.com...")
+        driver.get("https://app.usesprout.com")
+
+        # ── Manual login ─────────────────────────────────────────────
+        print("\n🔐 Please log in to your Sprout account in the browser window.")
+        print("   Once you are on the job swipe/feed screen, come back here.")
+        input("\n   ▶  Press ENTER when you're on the job feed screen: ")
+        print()
+
+        # ── Optional DOM debug snapshot ──────────────────────────────
+        debug = input("🔍 Print DOM snapshot for debugging? (y/N): ").strip().lower()
+        if debug == "y":
+            try:
+                snap = driver.find_element(By.TAG_NAME, "body").text[:3000]
+                print("\n─── DOM TEXT SNAPSHOT (first 3000 chars) ───")
+                print(snap)
+                print("────────────────────────────────────────────\n")
+            except Exception as e:
+                print(f"Couldn't get snapshot: {e}")
+
+        input("\n   ▶  Press ENTER to START swiping: ")
+        print("\n🚀 Starting auto-swipe loop...\n")
+
+        # ── Swipe loop ───────────────────────────────────────────────
+        while True:
+            if MAX_JOBS and processed >= MAX_JOBS:
+                print(f"\n✅ Reached MAX_JOBS limit ({MAX_JOBS}). Stopping.")
+                break
+
+            if is_feed_empty(driver):
+                print("\n✅ Feed appears empty — all done!")
+                break
+
+            time.sleep(SWIPE_DELAY)
+
+            info = get_job_info(driver)
+
+            if not info["title"] and not info["raw"]:
+                consecutive_errors += 1
+                print(f"  ⚠️  Could not read job card (attempt {consecutive_errors})")
+                if consecutive_errors >= 5:
+                    print("\n❌ Too many consecutive read errors. Stopping.")
+                    print("   Tip: Re-run and enter 'y' at the debug prompt.")
+                    break
+                time.sleep(2)
+                continue
+            else:
+                consecutive_errors = 0
+
+            processed += 1
+            title    = info["title"]    or "(unknown title)"
+            location = info["location"] or info["raw"][:80]
+
+            apply     = should_apply(info["title"], info["location"], info["description"])
+            direction = "right" if apply else "left"
+            action    = "✅ APPLY" if apply else "❌ SKIP "
+
+            if apply:
+                applied += 1
+                reason = ""
+            else:
+                skipped += 1
+                reasons = []
+                if not is_target_location(info["location"]):
+                    reasons.append("not CA/AZ")
+                if not is_entry_level(info["title"], info["description"]):
+                    reasons.append("not entry-level")
+                if not is_tech_job(info["title"], info["description"]):
+                    reasons.append("not tech")
+                reason = f"  ({', '.join(reasons)})" if reasons else ""
+
+            print(f"[{processed:>4}] {action} | {title[:50]:<50} | {location[:30]}{reason}")
+
+            swipe(driver, direction)
+
+    except KeyboardInterrupt:
+        print("\n\n⛔ Stopped by user (Ctrl+C).")
+
+    finally:
+        print(f"""
+╔══════════════════════════════════════╗
+║         SESSION COMPLETE             ║
+╠══════════════════════════════════════╣
+║  Total processed : {processed:<18}║
+║  Applied (→)     : {applied:<18}║
+║  Skipped (←)     : {skipped:<18}║
+╚══════════════════════════════════════╝
+        """)
+        input("Press ENTER to close the browser...")
+        driver.quit()
+
+
+if __name__ == "__main__":
+    main()
